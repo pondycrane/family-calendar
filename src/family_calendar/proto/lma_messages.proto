@@ -150,12 +150,13 @@ message CommandRequest {
 
 // --- Family calendar (read-only fetch) ---
 //
-// The calendar lives in the in-cluster Postgres (`lmao` db, `cal_events`
-// table, see lma_core/calendar_pg.py) and is edited OUT-OF-BAND — the
-// operator inserts/updates/deletes events directly with psql; DB triggers
-// stamp updated_ms/rev and convert hard DELETEs into tombstones so removals
-// propagate to every client on the next sync.  The LMAO wire protocol only
-// READS it: a client syncs by delta watermark and renders locally.
+// The calendar lives in a store (`cal_events` table, SQLite or Postgres —
+// see the family_calendar store module) and is edited OUT-OF-BAND — the
+// operator inserts/updates/deletes events directly with SQL or the CLI; DB
+// triggers (Postgres) / store semantics (SQLite) stamp updated_ms/rev and
+// convert hard DELETEs into tombstones so removals propagate to every client
+// on the next sync.  The wire protocol only READS it: a client syncs by
+// delta watermark and renders locally.
 //   Client -> server: LMAOEnvelope{ request.calendar }        (Request.kind)
 //   Server -> client: CalendarBundle (+ DeliveryAck iff request_ack)
 message CalendarRequest {

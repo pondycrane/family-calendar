@@ -99,8 +99,8 @@ flash scripts.  Other knobs (`RD_CAL_TCP_PORT`, `RD_SYNC_INTERVAL_SECONDS`,
 ## Wire contract (implemented exactly)
 
 Framed-TCP to `FC_SERVER_HOST:RD_CAL_TCP_PORT` (default `4247`, the server's
-`FC_TCP_PORT` (config `server.tcp_port`); host is a LAN hostname, never an IP — tp4's wlan0 is
-DHCP and has moved):
+`FC_TCP_PORT` (config `server.tcp_port`); host is a LAN hostname, never an IP —
+DHCP addresses move and silently strand the panel):
 
 ```
 client -> server   [u32 BE length][CalendarRequest protobuf]
@@ -157,10 +157,11 @@ Refresh cadence differs between the two slots, and it is worth knowing why:
   hold loop only advances the header clock; the temperature does not change
   until the next sync.
 - **The headline event's forecast** IS gated by the delta: a row only re-ships
-  when its `updated_ms` moves.  The hourly in-cluster calendar-sync CronJob
-  (`k8s/calendar-sync.yaml`) touches every in-window row on each run, so an
-  event's forecast advances hourly as its date approaches.  If that CronJob is
-  stopped, per-event weather freezes on the panel.
+  when its `updated_ms` moves.  The hourly sync/pics run (`family-calendar
+  sync` + `family-calendar pics` via cron or a systemd timer) re-stamps every
+  in-window row on each run, so an event's forecast advances hourly as its
+  date approaches.  If that schedule is stopped, per-event weather freezes on
+  the panel.
 
 The device sends `since_ms = last watermark` (persisted in NVS), so the reply
 is a small delta; it merges the delta into the NVS-persisted event cache

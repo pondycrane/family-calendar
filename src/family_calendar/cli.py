@@ -153,9 +153,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     wx = weather_from_config(cfg.weather) if cfg.weather.enabled() else None
 
     async def run() -> int:
-        tcp = await start_calendar_tcp_server(
-            cal, host=cfg.server.tcp_host, port=cfg.server.tcp_port,
-            pic_store=pics, weather=wx)
+        try:
+            tcp = await start_calendar_tcp_server(
+                cal, host=cfg.server.tcp_host, port=cfg.server.tcp_port,
+                pic_store=pics, weather=wx)
+        except OSError as exc:
+            print(f"ERROR: cannot bind the panel TCP service on "
+                  f"{cfg.server.tcp_host}:{cfg.server.tcp_port} ({exc}) — "
+                  f"another user's serve is probably using it; change "
+                  f"server.tcp_port in YOUR config", file=sys.stderr)
+            return 1
         try:
             web = make_http_server(CalendarViewer(cfg, cal, pics),
                                    cfg.server.web_host, cfg.server.web_port)
@@ -163,7 +170,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             tcp.close()
             print(f"ERROR: cannot bind the web viewer on "
                   f"{cfg.server.web_host}:{cfg.server.web_port} ({exc}) — "
-                  f"change server.web_port in the config", file=sys.stderr)
+                  f"another user's serve is probably using it; change "
+                  f"server.web_port in YOUR config", file=sys.stderr)
             return 1
         loop = asyncio.get_running_loop()
         web_task = loop.run_in_executor(None, web.serve_forever)

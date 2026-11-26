@@ -41,12 +41,13 @@
 #define RD_WIFI_PASS_DEFAULT ""
 #endif
 
-/* ---- LMAO calendar sync (framed-TCP calendar read on the lmao server) ---- */
-/* Hostname, not an IP: tp4's wlan0 is DHCP and its address has already moved
- * once (.67 -> .68), which silently stranded the panel.  The router's DNS
- * resolves the node names, and the ESP32 uses the DHCP-provided resolver. */
+/* ---- Calendar sync (framed-TCP calendar read on the server) ---- */
+/* Hostname, not an IP: DHCP addresses move and silently strand the panel.
+ * The LAN's DNS resolves hostnames, and the ESP32 uses the DHCP-provided
+ * resolver.  Set per board at flash time (--server-host / FC_SERVER_HOST ->
+ * NVS server_host); empty here means "no server until NVS provides one". */
 #ifndef RD_SERVER_HOST_DEFAULT
-#define RD_SERVER_HOST_DEFAULT "tp4"
+#define RD_SERVER_HOST_DEFAULT ""
 #endif
 #ifndef RD_CAL_TCP_PORT
 #define RD_CAL_TCP_PORT        4247u  /* framed-TCP CalendarRequest/Bundle */
@@ -65,11 +66,12 @@
 #endif
 
 /* ---- Timing / robustness ---- */
-/* Hold between syncs.  The in-cluster calendar-sync CronJob touches every
- * in-window row hourly (k8s/calendar-sync.yaml), so a 30-min cadence fetched
- * the same reply twice: one sync per hour is the natural floor for both the
- * event delta and the `now` weather slot.  Every sync pays a full WiFi
- * start/assoc/DHCP/DNS, which is the most expensive thing the board does. */
+/* Hold between syncs.  The hourly sync/pics run (family-calendar sync +
+ * family-calendar pics via cron or a systemd timer) re-stamps every in-window
+ * row, so a 30-min cadence fetched the same reply twice: one sync per hour is
+ * the natural floor for both the event delta and the `now` weather slot.
+ * Every sync pays a full WiFi start/assoc/DHCP/DNS, which is the most
+ * expensive thing the board does. */
 #define RD_SYNC_INTERVAL_SECONDS   3600u
 #define RD_WIFI_CONNECT_TIMEOUT_S  15u
 /* Hold-loop tick.  The reflective ST7305 keeps its image (the panel is fed

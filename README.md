@@ -117,6 +117,100 @@ open-ended extension points — good project territory:
   illustrate a calendar with no Google credentials at all.
 - Wire the viewer API into a voice assistant, a phone widget, a Matrix bot…
 
+## Running it on a Linux machine (no Kubernetes, no Docker)
+
+Everything is plain Python + SQLite (or Postgres if you choose it); the only
+container in the repo is the ESP-IDF build image for the firmware, which is
+optional unless you flash boards.
+
+### Shared machine, multiple users
+
+The design assumption is **one clone + one runtime per user on a shared box**:
+
+- Each clone carries its own SQLite database (`sqlite:///family_calendar.db`
+  resolves inside the clone's working directory) and its own Google token
+  (`~/.config/family-calendar/google_token.json` is per-user). Nothing is
+  shared except the LAN.
+- **Ports are per user**: only one process can hold `server.tcp_port: 4247`
+  and `server.web_port: 8080`. Pick a distinct pair per user in YOUR
+  `family-calendar.yaml` (e.g. offset by your uid: 4247+uid, 8080+uid); every
+  RoboDog then points its `server_host:port` at its owner's instance. `serve`
+  fails with a clear message if a port is taken.
+- Job names don't collide: each user runs their own **systemd user units**
+  (below), so `family-calendar-sync` exists once per user by design. Never
+  install these as root system units with a fixed `User=` — that is exactly
+  the multi-user collision this design avoids.
+- Never run another user's sync against your token: the Google token and the
+  store are per clone, and a sync writes into whichever DB its config points
+  at. Point `FC_CONFIG`/`FC_DB` at your own files only.
+
+### systemd user units (survive logout with linger)
+
+Per user, with the venv inside the clone (adjust the clone path):
+
+```sh
+cd ~/family-calendar && python3 -m venv .venv
+.venv/bin/pip install -e ".[google]"
+mkdir -p ~/.config/systemd/user
+loginctl enable-linger "$USER"        # run jobs without an active login
+```
+
+`~/.config/systemd/user/family-calendar-sync.service` (hourly sync + pics):
+
+```ini
+[Unit]
+Description=family-calendar sync (Google -> store -> tiles)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/family-calendar
+ExecStart=%h/family-calendar/.venv/bin/family-calendar sync --yes
+ExecStartPost=%h/family-calendar/.venv/bin/family-calendar pics
+```
+
+`~/.config/systemd/user/family-calendar-sync.timer`:
+
+```ini
+[Unit]
+Description=hourly family-calendar sync
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+`~/.config/systemd/user/family-calendar-serve.service` (the panel's TCP
+service + web viewer, always on):
+
+```ini
+[Unit]
+Description=family-calendar server (panel TCP + web viewer)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/family-calendar
+ExecStart=%h/family-calendar/.venv/bin/family-calendar serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now family-calendar-sync.timer family-calendar-serve
+journalctl --user -u family-calendar-serve -f
+```
+
+`WorkingDirectory=%h/family-calendar` is what makes the relative SQLite path
+(and `pics`' asset lookups) resolve inside YOUR clone. The Google token is an
+authorized-user refresh token stored per user at
+`~/.config/family-calendar/google_token.json` (mode 600); scope is read-only
+calendar.
+
 ## Operational notes
 
 - `serve` binds the web viewer to `127.0.0.1` by default and the panel TCP

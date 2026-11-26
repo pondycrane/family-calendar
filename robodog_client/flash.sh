@@ -89,7 +89,6 @@ secrets_define() {
 if [ -z "$WIFI_SSID" ]; then WIFI_SSID="$(secrets_define RD_WIFI_SSID_DEFAULT)"; fi
 if [ -z "$WIFI_PASS" ]; then WIFI_PASS="$(secrets_define RD_WIFI_PASS_DEFAULT)"; fi
 if [ -z "$SERVER_HOST" ]; then SERVER_HOST="$(secrets_define RD_SERVER_HOST_DEFAULT)"; fi
-SERVER_HOST="${SERVER_HOST:-tp4}"
 
 rd_require_host_esptool
 
@@ -109,6 +108,11 @@ if [ "$NVS_FLAG" -eq 1 ]; then
         echo "  with no network). Pass --wifi-ssid/--wifi-pass, export" >&2
         echo "  FC_WIFI_SSID/FC_WIFI_PASS, or create the local" >&2
         echo "  (gitignored) $SECRETS." >&2
+        exit 2
+    fi
+    if [ -z "$SERVER_HOST" ]; then
+        echo "error: writing NVS needs a server host (the panel reads it at" >&2
+        echo "  boot). Pass --server-host <host> or export FC_SERVER_HOST." >&2
         exit 2
     fi
     echo "======================================================================"

@@ -22,9 +22,9 @@ google:
 
 server:
   tcp_host: 0.0.0.0    # framed-TCP the RoboDog panel reads
-  tcp_port: 4247
+  tcp_port: 4247       # SHARED MACHINE? pick a unique port per user (e.g. 4247+uid)
   web_host: 127.0.0.1  # web viewer (use 0.0.0.0 to share on your LAN)
-  web_port: 8080
+  web_port: 8080       # SHARED MACHINE? pick a unique port per user too
 
 kids:
   - name: alex
