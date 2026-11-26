@@ -1,0 +1,51 @@
+# family-calendar configuration — PUBLIC EXAMPLE.
+# Copy to family-calendar.yaml and fill in your own kids; that file is
+# gitignored because it carries their real emails.
+
+calendar_id: family
+timezone: America/New_York
+window_days: 14
+
+# SQLite by default (zero setup, one file). Postgres example:
+#   database: postgresql://user:pass@host:5432/familycalendar
+database: sqlite:///family_calendar.db
+
+google:
+  token: ~/.config/family-calendar/google_token.json
+  client_secrets: ~/.config/family-calendar/client_secrets.json
+  calendar: primary
+
+# Optional weather on the panel (Open-Meteo, no API key):
+# weather:
+#   lat: 40.2
+#   lon: -74.7
+
+server:
+  tcp_host: 0.0.0.0    # framed-TCP the RoboDog panel reads
+  tcp_port: 4247
+  web_host: 127.0.0.1  # web viewer (use 0.0.0.0 to share on your LAN)
+  web_port: 8080
+
+kids:
+  - name: alex
+    email: alex@example.com
+    aliases: [alexandra]
+    initials: [A]
+    word: girl
+    characters: [pikachu, eevee, charmander, squirtle]
+  - name: sam
+    email: sam@example.com
+    aliases: [samuel]
+    initials: [S]
+    word: boy
+    characters: [bluey, bingo]
+
+pictures:
+  enabled: true
+  tile: 176x176
+  threshold: 140
+  generic_characters: [bluey, "peppa pig", "spongebob squarepants"]
+  # character_search: {heihei: "moana heihei chicken"}
+  # character_rivals: {heihei: [maui, pua, tamatoa]}
+  # action_pins: {sam: {"doing martial arts": heihei}}
+  # activities: {tennis: "playing tennis"}

@@ -1,0 +1,27 @@
+# your config carries the kids' real emails — never commit it
+family-calendar.yaml
+config.yaml
+
+# sqlite databases
+*.db
+*.db-wal
+*.db-shm
+
+# google oauth
+*token*.json
+client_secrets*.json
+
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# firmware build artifacts (see robodog_client/.gitignore)
+robodog_client/sdkconfig
+robodog_client/components/u8g2/csrc/
+robodog_client/build/
+robodog_client/main/local_secrets.h
+robodog_client/.xiaozhi/
+robodog_client/.esp-claw/
