@@ -1,0 +1,148 @@
+#!/bin/sh
+# family-calendar pre-commit secret gate.
+#
+# Refuses a commit whose STAGED changes contain a credential.  Ported from
+# pondycrane/LMAO (.githooks/pre-commit).  The primary engine is gitleaks
+# (MIT, https://github.com/gitleaks/gitleaks), scanning the index
+# (`gitleaks git --staged`), so partially staged files are checked exactly as
+# they will be committed — not the working tree.
+#
+# When gitleaks is NOT installed the hook falls back to a built-in pattern
+# scan (filename gate + credential-shaped strings) so every clone is gated
+# even before `tools/install_hooks.sh` fetches the real engine.
+#
+# Install:  bash tools/install_hooks.sh        (idempotent; safe after clone)
+# Emergency bypass:  FC_SKIP_SECRET_SCAN=1 git commit ...
+# (or `git commit --no-verify`; both skip every pre-commit hook).
+
+set -eu
+
+if [ "${FC_SKIP_SECRET_SCAN:-0}" = "1" ]; then
+    echo "pre-commit: FC_SKIP_SECRET_SCAN=1 — secret scan skipped" >&2
+    exit 0
+fi
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
+    echo "pre-commit: not inside a git work tree" >&2
+    exit 1
+}
+cd "$ROOT"
+
+# ---------------------------------------------------------------------------
+# 1. Filename gate.
+# A private key or token file is not always detectable by content (an OAuth
+# refresh token is a JSON blob a regex may miss; a PEM may be encrypted).
+# Reject the known credential-bearing names outright.  Public keys (.pub) and
+# checked-in templates (*.example / *.sample / *.template) stay allowed.
+# family-calendar.yaml is ALSO rejected: it carries the kids' real emails —
+# config.example.yaml is the committable template.
+# ---------------------------------------------------------------------------
+bad_paths=""
+while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+        *.pub) continue ;;
+        .env|*/.env|.env.*|*/.env.*)
+            case "$path" in
+                *.example|*.sample|*.template) continue ;;
+            esac
+            bad_paths="${bad_paths}${path}
+" ;;
+        *.pem|*.key|*.p12|*.pfx|*.jks|*.kdbx|.netrc|*/.netrc|id_rsa|*/id_rsa|id_dsa|*/id_dsa|id_ecdsa|*/id_ecdsa|id_ed25519|*/id_ed25519|identity|*/identity|local_secrets.h|*/local_secrets.h|google_token.json|*/google_token.json|token.json|*/token.json|client_secrets*.json|*/client_secrets*.json|credentials.json|*/credentials.json|family-calendar.yaml)
+            bad_paths="${bad_paths}${path}
+" ;;
+    esac
+done <<EOF
+$(git diff --cached --name-only --diff-filter=ACMRT)
+EOF
+
+if [ -n "$bad_paths" ]; then
+    echo "pre-commit: refusing to commit credential-bearing path(s):" >&2
+    printf '%s' "$bad_paths" >&2
+    echo "Remove them from the index (git rm --cached <path>) or rename/move" >&2
+    echo "them outside the repo.  Tokens belong in ~/.config/family-calendar/," >&2
+    echo "WiFi/server config in the board's NVS at flash time — never in git." >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Locate gitleaks.  Order: $FC_GITLEAKS, PATH, the LMAO shared install,
+# the family-calendar shared install.
+# ---------------------------------------------------------------------------
+GITLEAKS_BIN="${FC_GITLEAKS:-}"
+if [ -z "$GITLEAKS_BIN" ]; then
+    if command -v gitleaks >/dev/null 2>&1; then
+        GITLEAKS_BIN=$(command -v gitleaks)
+    elif [ -x "${XDG_DATA_HOME:-$HOME/.local/share}/lmao/bin/gitleaks" ]; then
+        GITLEAKS_BIN="${XDG_DATA_HOME:-$HOME/.local/share}/lmao/bin/gitleaks"
+    elif [ -x "${XDG_DATA_HOME:-$HOME/.local/share}/family-calendar/bin/gitleaks" ]; then
+        GITLEAKS_BIN="${XDG_DATA_HOME:-$HOME/.local/share}/family-calendar/bin/gitleaks"
+    fi
+fi
+
+if [ -n "$GITLEAKS_BIN" ] && [ -x "$GITLEAKS_BIN" ]; then
+    # `gitleaks git --staged` needs >= 8.19.  Fail closed on an older binary
+    # rather than silently skipping the scan with an unknown-flag error.
+    ver=$("$GITLEAKS_BIN" version 2>/dev/null | head -n 1 | tr -d 'v') || ver=""
+    case "$ver" in
+        [0-9]*.[0-9]*) ;;
+        *)
+            echo "pre-commit: could not determine the gitleaks version (got '$ver') — failing closed." >&2
+            exit 1
+            ;;
+    esac
+    major=${ver%%.*}
+    rest=${ver#*.}
+    minor=${rest%%.*}
+    if [ "$major" -lt 8 ] || { [ "$major" -eq 8 ] && [ "$minor" -lt 19 ]; }; then
+        echo "pre-commit: gitleaks $ver is too old (need >= 8.19 for 'git --staged')." >&2
+        echo "Upgrade with:  bash tools/install_hooks.sh" >&2
+        exit 1
+    fi
+
+    # --redact keeps the secret value out of the terminal/CI log; the rule,
+    # file and line are still reported.
+    if ! "$GITLEAKS_BIN" git --pre-commit --staged --redact --verbose --no-banner "$ROOT"; then
+        echo "" >&2
+        echo "pre-commit: secret(s) detected in the staged changes — commit refused." >&2
+        echo "Remove and ROTATE the credential, then re-stage." >&2
+        echo "Emergency bypass: FC_SKIP_SECRET_SCAN=1 git commit ..." >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Fallback scan (no gitleaks installed): regex the STAGED blobs for
+# credential-shaped strings.  Coarser than gitleaks, but it keeps every clone
+# gated.  Warn loudly so the real engine gets installed.
+# ---------------------------------------------------------------------------
+echo "pre-commit: gitleaks not found — running the built-in pattern scan." >&2
+echo "  (install the real engine with:  bash tools/install_hooks.sh)" >&2
+
+hits=""
+while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    if grep -qI . "$f" 2>/dev/null; then
+        found=$(grep -nEi \
+            'hskey-auth|oc_sk_|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_|xox[pbars]-|GOCSPX-|1//0g[a-zA-Z0-9_-]{20,}|(password|passwd|api_key|apikey|secret)[[:space:]]*=[[:space:]]*["'\''][A-Za-z0-9+/]{16,}["'\'']' \
+            "$f" 2>/dev/null | head -3 || true)
+        if [ -n "$found" ]; then
+            hits="${hits}${f}:
+${found}
+"
+        fi
+    fi
+done <<EOF
+$(git diff --cached --name-only --diff-filter=ACMRT)
+EOF
+
+if [ -n "$hits" ]; then
+    echo "" >&2
+    echo "pre-commit: credential-shaped string(s) in the staged changes — commit refused." >&2
+    echo "$hits" >&2
+    echo "Remove and ROTATE the credential, then re-stage." >&2
+    echo "Emergency bypass: FC_SKIP_SECRET_SCAN=1 git commit ..." >&2
+    exit 1
+fi
+exit 0

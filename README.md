@@ -216,6 +216,21 @@ authorized-user refresh token stored per user at
 `~/.config/family-calendar/google_token.json` (mode 600); scope is read-only
 calendar.
 
+## Development
+
+After cloning, install the pre-commit secret gate (idempotent; scans every
+commit's staged changes for credentials — gitleaks when available, a built-in
+pattern scan otherwise, failing closed on scan errors):
+
+```sh
+bash tools/install_hooks.sh
+```
+
+`family-calendar.yaml` (your real config, kids' emails included) and any
+`*.key`/`token.json`/`local_secrets.h` are refused by name outright —
+`config.example.yaml` is the committable template. Emergency bypass for a
+false positive: `FC_SKIP_SECRET_SCAN=1 git commit ...`.
+
 ## Operational notes
 
 - `serve` binds the web viewer to `127.0.0.1` by default and the panel TCP
