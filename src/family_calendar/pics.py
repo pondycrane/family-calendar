@@ -1121,18 +1121,28 @@ def kid_events_needing_pics(cal, pic_store, force: bool = False,
 
 def run_pics(cfg, dry_run: bool = False, force: bool = False, since_days: int = 0,
              limit: int = 0, keys: tuple[str, ...] = (),
-             threshold: int | None = None) -> int:
+             threshold: int | None = None, kids: tuple[str, ...] = ()) -> int:
     """Fill missing picture tiles for ``cfg``'s calendar; returns a process code.
 
     ``dry_run`` lists the events/keys that need a pic without searching or
     storing.  ``force`` regenerates even stored keys; ``since_days`` backfills
     recent (past) events; ``limit`` caps the batch nearest-first; ``keys``
-    narrows to specific pic keys.  ``threshold`` defaults to
+    narrows to specific pic keys; ``kids`` scopes the run to events carrying
+    one of those family members as a participant.  ``threshold`` defaults to
     ``cfg.pictures.threshold``; the tile size is ``cfg.pictures.tile_w`` x
     ``cfg.pictures.tile_h``.  Returns 0 on success (or nothing to do), 1 when
     any event failed or the store is unreachable.
     """
     _prefer_ipv4()
+
+    want = {k.strip().lower() for k in kids if k and k.strip()}
+    known = {k.name.lower() for k in cfg.kids}
+    for k in want:
+        if k not in known:
+            print(f"ERROR: kid {k!r} is not in the config's kids list "
+                  f"({', '.join(sorted(known)) or 'none configured'})",
+                  file=sys.stderr)
+            return 1
 
     if threshold is None:
         threshold = int(cfg.pictures.threshold)
@@ -1152,6 +1162,9 @@ def run_pics(cfg, dry_run: bool = False, force: bool = False, since_days: int = 
                                      since_days=since_days,
                                      limit=limit,
                                      keys=tuple(keys))
+    if want:
+        needed = [r for r in needed
+                  if want.intersection(p.strip().lower() for p in (r[3] or []))]
     if dry_run:
         print(f"=== {len(needed)} kid event(s) need a pic ===")
         for _uid, title, pic, participants in needed:

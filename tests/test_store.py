@@ -168,6 +168,50 @@ def test_pic_key_stability():
     assert pic_key_for_uid("abc") != pic_key_for_uid("abd")
 
 
+def test_kid_scoped_sync_writes_only_that_kid_and_keeps_the_rest(cal):
+    """--kid scopes the WRITE without retracting the other kids' rows."""
+    from family_calendar.config import Config, Kid
+    from family_calendar.sync import sync
+
+    cfg = Config()
+    cfg.kids = [Kid(name="alex", email="alex@example.com"),
+                Kid(name="sam", email="sam@example.com")]
+    now = int(time.time() * 1000)
+    events = [
+        {"id": gcal_uid(1), "summary": "A tennis",
+         "start": {"dateTime": "2026-12-01T15:00:00-05:00"},
+         "end": {"dateTime": "2026-12-01T16:00:00-05:00"},
+         "attendees": [{"email": "alex@example.com"}]},
+        {"id": gcal_uid(2), "summary": "S chess",
+         "start": {"dateTime": "2026-12-01T17:00:00-05:00"},
+         "end": {"dateTime": "2026-12-01T18:00:00-05:00"},
+         "attendees": [{"email": "sam@example.com"}]},
+    ]
+    # seed the store with BOTH kids' rows (as an earlier full sync would have)
+    sync(cal, cfg, events, dry_run=False, now_ms=now, window_days=14)
+
+    # a kid-scoped run: Google still lists BOTH events, but the run is
+    # scoped to alex — only alex's row is written, and sam's row survives
+    # (the retraction keep-set stays unfiltered)
+    planned, pruned = sync(cal, cfg, events, dry_run=False,
+                           now_ms=now, window_days=14, kids=("alex",))
+    assert [r["participants"] for r in planned] == [["alex"]]
+    assert pruned == []  # sam's row was NOT retracted by alex's scoped run
+    rows = {e["uid"]: e for e in cal.sync("family")[0]}
+    assert rows[gcal_uid(2)]["deleted"] is False
+    assert rows[gcal_uid(2)]["participants"] == ["sam"]
+    # a dry run with --kid also reports only the scoped rows
+    planned, _ = sync(cal, cfg, events, dry_run=True,
+                      now_ms=now, window_days=14, kids=("sam",))
+    assert [r["participants"] for r in planned] == [["sam"]]
+    # ...but when Google GENUINELY drops an event, a kid-scoped run still
+    # retracts it if it was that kid's own (Google lists only alex's event
+    # now; sam's event is gone from Google, so keep=[uid1] and uid2 retracts)
+    planned, pruned = sync(cal, cfg, events[:1], dry_run=False,
+                           now_ms=now, window_days=14, kids=("alex",))
+    assert [p["uid"] for p in pruned] == [gcal_uid(2)]
+
+
 def test_events_for_pics(cal):
     cal.upsert("family", gcal_uid(1), "tennis", "", time.time() * 1000 + 3600_000,
                time.time() * 1000 + 7200_000, "ev_1", ["alex"])

@@ -81,7 +81,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if input("continue? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
     return run_sync(cfg, dry_run=args.dry_run, window_days=args.window_days,
-                    token=args.token)
+                    token=args.token, kids=tuple(args.kid))
 
 
 def cmd_pics(args: argparse.Namespace) -> int:
@@ -90,7 +90,7 @@ def cmd_pics(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     return run_pics(cfg, dry_run=args.dry_run, force=args.force,
                     since_days=args.since_days, limit=args.limit,
-                    keys=tuple(args.key))
+                    keys=tuple(args.key), kids=tuple(args.kid))
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -224,6 +224,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--yes", action="store_true", help="skip the write confirmation")
     sp.add_argument("--window-days", type=int)
     sp.add_argument("--token", help="Google token path override")
+    sp.add_argument("--kid", action="append", default=[], metavar="NAME",
+                    help="scope the run to this family member (repeatable; "
+                         "name must exist in the config's kids list)")
     sp.set_defaults(fn=cmd_sync)
 
     sp = sub.add_parser("pics", help="fetch/store kid-event tiles")
@@ -233,6 +236,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--since-days", type=int, default=0)
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--key", action="append", default=[], metavar="PIC_KEY")
+    sp.add_argument("--kid", action="append", default=[], metavar="NAME",
+                    help="scope the run to this family member (repeatable)")
     sp.set_defaults(fn=cmd_pics)
 
     sp = sub.add_parser("add", help="add a manual event (no Google)")

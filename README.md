@@ -64,8 +64,11 @@ FC_WIFI_SSID=... FC_WIFI_PASS=... \
 ```
 
 - `--kid-name` makes the board a kid-dedicated panel; omit it for family mode.
-  Credentials go into the board's NVS at flash time — never compiled into the
-  image (a local, gitignored `main/local_secrets.h` works too).
+  **The name must equal a `kids[].name` in the server's `family-calendar.yaml`**
+  — the board sends it as the `participant` filter, and the server matches it
+  against the participant tags the sync wrote.  Credentials go into the board's
+  NVS at flash time — never compiled into the image (a local, gitignored
+  `main/local_secrets.h` works too).
 - The board reads `server_host` from its NVS (`FC_SERVER_HOST` / `--server-host`
   at flash time); set it to the machine running `family-calendar serve`.
 - One sync per ~30–60 min, framed TCP, delta watermark — the same wire
@@ -88,10 +91,16 @@ FC_WIFI_SSID=... FC_WIFI_PASS=... \
 Everything personal lives in `family-calendar.yaml` (gitignored). See
 [`config.example.yaml`](config.example.yaml). Notes:
 
-- **Kids**: `email` matches Google attendees; `aliases`/`initials` match event
-  titles; `characters` is that kid's theme pool the picture stage rotates
-  through (seeded per event occurrence, so a weekly "tennis" shows a different
-  character each week but never reshuffles on re-run).
+- **Kids**: `name` is the family member's identifier — it becomes the
+  `participants` tag on every synced event, the picture theme's owner, and the
+  string a kid-dedicated panel filters on (the board's `--kid-name` must
+  **match a `name` here**). `email` matches Google attendees; `aliases`/
+  `initials` match event titles; `characters` is that kid's theme pool the
+  picture stage rotates through (seeded per event occurrence, so a weekly
+  "tennis" shows a different character each week but never reshuffles on
+  re-run). **Scope a job to one member** with `sync --kid alex` /
+  `pics --kid alex` (repeatable; a kid-scoped sync never retracts the other
+  kids' rows).
 - **Pictures**: `character_search` gives a better web-search phrase for a weak
   subject; `character_rivals` rejects pages advertising another cast member;
   `action_pins` pins one action to one character; `activities` extends the

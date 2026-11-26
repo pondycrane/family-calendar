@@ -180,23 +180,31 @@ def build_event(event: dict, cfg: Config) -> dict | None:
 
 
 def sync(store, cfg: Config, events: list[dict], dry_run: bool, now_ms: int,
-         window_days: int) -> tuple[list[dict], list[dict]]:
+         window_days: int, kids: tuple[str, ...] = ()) -> tuple[list[dict], list[dict]]:
     """Upsert mapped events, then retract sync-owned rows Google dropped.
 
     Returns ``(planned_rows, pruned_rows)``.  Upsert alone is additive: a
     Google occurrence that MOVED or was re-created keeps its old ``uid`` row
     behind (the upsert only touches ids it is handed), so the panel showed the
-    same event twice — once at the old time with the old title, once at the new
-    one.  Google is the source of truth for the window, so every sync-owned row
-    starting inside it whose id Google no longer lists is tombstoned.
+    same event twice — once at the old time with the old title, once at the
+    new one.  Google is the source of truth for the window, so every sync-owned
+    row starting inside it whose id Google no longer lists is tombstoned.
 
     "Sync-owned" is decided by the uid SHAPE (``store.GCAL_UID_PATTERN``)
     in the store query, so an operator's hand-written row is never retracted.
+
+    ``kids`` scopes the WRITE to those family members: only rows whose
+    participants include one of them are upserted.  The retraction keep-set
+    stays UNFILTERED — a ``--kid alex`` run must never tombstone sam's rows
+    just because this run only wrote alex's.
     """
+    want = {k.strip().lower() for k in kids if k and k.strip()}
     planned = []
     for ev in events:
         row = build_event(ev, cfg)
         if row is None:
+            continue
+        if want and not want.intersection(row["participants"]):
             continue
         planned.append(row)
         if not dry_run:
@@ -208,6 +216,8 @@ def sync(store, cfg: Config, events: list[dict], dry_run: bool, now_ms: int,
             )
 
     to_ms = now_ms + window_days * 86_400_000
+    # keep = EVERY id Google lists (unfiltered), so a kid-scoped run never
+    # retracts the rows it did not write.
     keep = [ev["id"] for ev in events if ev.get("id")]
     if dry_run:
         existing = store.gcal_rows_in_window(cfg.calendar_id, now_ms, to_ms)
@@ -219,14 +229,23 @@ def sync(store, cfg: Config, events: list[dict], dry_run: bool, now_ms: int,
 
 
 def run_sync(cfg: Config, dry_run: bool = False, window_days: int | None = None,
-             token: str | None = None) -> int:
+             token: str | None = None, kids: tuple[str, ...] = ()) -> int:
     """Fetch from Google and sync into the store; returns a process exit code.
 
     The Google fetch is pointed at ``token`` (else ``cfg.google.token``, with
     ``~`` expanded), ``cfg.google.calendar``; ``window_days`` overrides
-    ``cfg.window_days`` when given.
+    ``cfg.window_days`` when given.  ``kids`` scopes the run to those family
+    members (names must exist in the config's kids list).
     """
     force_ipv4()  # host quirk: prefer IPv4 where AAAA routes are broken
+
+    known = {k.name.lower() for k in cfg.kids}
+    for k in kids:
+        if k.strip().lower() not in known:
+            print(f"ERROR: kid {k!r} is not in the config's kids list "
+                  f"({', '.join(sorted(known)) or 'none configured'})",
+                  file=sys.stderr)
+            return 1
 
     days = cfg.window_days if window_days is None else window_days
     token_path = os.path.expanduser(token or cfg.google.token)
@@ -249,10 +268,14 @@ def run_sync(cfg: Config, dry_run: bool = False, window_days: int | None = None,
         return 1
 
     fmt = "PLAN" if dry_run else "UPSERT"
-    print(f"=== {fmt}: {len(events)} matching Google event(s) in next {days}d ===")
+    scope = f" (kids: {', '.join(kids)})" if kids else ""
+    print(f"=== {fmt}: {len(events)} matching Google event(s) in next {days}d{scope} ===")
+    want = {k.strip().lower() for k in kids if k and k.strip()}
     for ev in events:
         row = build_event(ev, cfg)
         if row is None:
+            continue
+        if want and not want.intersection(row["participants"]):
             continue
         st = datetime.fromtimestamp(row["start_ms"] / 1000,
                                     tz=timezone.utc).isoformat()
@@ -261,7 +284,7 @@ def run_sync(cfg: Config, dry_run: bool = False, window_days: int | None = None,
             f"pic={row['pic']}  {row['title']}"
         )
 
-    planned, pruned = sync(store, cfg, events, dry_run, now_ms, days)
+    planned, pruned = sync(store, cfg, events, dry_run, now_ms, days, kids=kids)
     for r in pruned:
         print(f"  RETRACT {r['uid']}")
     store.close()
