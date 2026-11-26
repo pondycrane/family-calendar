@@ -96,8 +96,9 @@ Everything personal lives in `family-calendar.yaml` (gitignored). See
   subject; `character_rivals` rejects pages advertising another cast member;
   `action_pins` pins one action to one character; `activities` extends the
   built-in event-title → activity-phrase map.
-- **Database**: `sqlite:///family_calendar.db` by default;
-  `postgresql://user:pass@host/db` uses the original Postgres DDL with its
+- **Database**: `sqlite:///family_calendar.db` by default — a relative sqlite
+  path anchors to the config file's directory (clone-local, inside your home)
+  and `postgresql://user:pass@host/db` uses the original Postgres DDL with its
   triggers (raw `psql` edits stay syncable there).
 - **Env overrides**: `FC_CONFIG`, `FC_DB`, `FC_WEATHER_LAT/LON/TTL_S`,
   `FC_WIFI_SSID/PASS`, `FC_SERVER_HOST` (flash-time NVS).
@@ -128,9 +129,13 @@ optional unless you flash boards.
 The design assumption is **one clone + one runtime per user on a shared box**:
 
 - Each clone carries its own SQLite database (`sqlite:///family_calendar.db`
-  resolves inside the clone's working directory) and its own Google token
-  (`~/.config/family-calendar/google_token.json` is per-user). Nothing is
-  shared except the LAN.
+  anchors to the CONFIG file's directory — not the process cwd — so the DB
+  stays clone-local and inside your home even when a cron or agent runs the
+  command from elsewhere) and its own Google token
+  (`~/.config/family-calendar/google_token.json` is per-user). The SQLite
+  *engine* is the shared system library (Python's stdlib `sqlite3` — nothing
+  to install per user); only the DB file is per clone. Nothing is shared
+  except the LAN.
 - **Ports are per user**: only one process can hold `server.tcp_port: 4247`
   and `server.web_port: 8080`. Pick a distinct pair per user in YOUR
   `family-calendar.yaml` (e.g. offset by your uid: 4247+uid, 8080+uid); every

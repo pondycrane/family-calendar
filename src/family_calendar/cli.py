@@ -105,7 +105,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     for k in kids:
         if cfg.kid(k) is None:
             print(f"warning: {k!r} is not in the config's kids list", file=sys.stderr)
-    store = open_calendar_store(cfg.database)
+    store = open_calendar_store(cfg.resolve_database())
     try:
         store.upsert(
             calendar_id=cfg.calendar_id, uid=uid, title=args.title,
@@ -122,7 +122,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     from .store import open_stores
 
     cfg = load_config(args.config)
-    cal, pics = open_stores(cfg.database)
+    cal, pics = open_stores(cfg.resolve_database())
     v = CalendarViewer(cfg, cal, pics)
     try:
         for section, kid in [("Family", None), *[(k.name, k) for k in cfg.kids]]:
@@ -149,7 +149,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config(args.config)
-    cal, pics = open_stores(cfg.database)
+    cal, pics = open_stores(cfg.resolve_database())
     wx = weather_from_config(cfg.weather) if cfg.weather.enabled() else None
 
     async def run() -> int:

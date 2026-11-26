@@ -242,7 +242,7 @@ def run_sync(cfg: Config, dry_run: bool = False, window_days: int | None = None,
         return 1
 
     try:
-        store = open_calendar_store(cfg.database)
+        store = open_calendar_store(cfg.resolve_database())
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: cannot open calendar store ({cfg.database}): {exc}",
               file=sys.stderr)

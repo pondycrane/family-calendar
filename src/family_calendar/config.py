@@ -94,13 +94,18 @@ class Config:
     calendar_id: str = "family"
     timezone: str = "America/New_York"
     window_days: int = 14
-    # sqlite:///path.db (default) or postgresql://user:pass@host:5432/db
+    # sqlite:///family_calendar.db (default) or postgresql://user:pass@host:5432/db
     database: str = "sqlite:///family_calendar.db"
     google: GoogleCfg = field(default_factory=GoogleCfg)
     weather: WeatherCfg = field(default_factory=WeatherCfg)
     server: ServerCfg = field(default_factory=ServerCfg)
     pictures: PicturesCfg = field(default_factory=PicturesCfg)
     kids: list[Kid] = field(default_factory=list)
+    # where this config was loaded from; relative sqlite paths anchor HERE, so
+    # every runtime artifact (DB, tokens) stays inside the user's home/clone
+    # no matter what the current working directory is (rule: a shared machine
+    # must never grow a database in /tmp or /var because of a wrong cwd).
+    source_path: str | None = None
 
     def kid(self, name: str) -> Kid | None:
         low = name.strip().lower()
@@ -108,6 +113,27 @@ class Config:
             if k.name.lower() == low:
                 return k
         return None
+
+    def anchor_dir(self) -> str:
+        """Directory runtime artifacts resolve against (the clone/config dir)."""
+        if self.source_path:
+            return os.path.dirname(os.path.abspath(self.source_path))
+        return os.getcwd()
+
+    def resolve_database(self) -> str:
+        """Anchor a relative ``sqlite:///`` path to the config's directory.
+
+        A PostgreSQL URL (or any non-sqlite URL) is returned untouched; an
+        absolute sqlite path too.  A relative one becomes
+        ``sqlite:///<config dir>/<path>`` so the database is clone-local and
+        inside the user's home even when the process runs from elsewhere.
+        """
+        url = self.database
+        if url.startswith("sqlite:///"):
+            rest = url[len("sqlite:///"):]
+            if not rest.startswith("/"):
+                return "sqlite:///" + os.path.join(self.anchor_dir(), rest)
+        return url
 
 
 def default_config_paths() -> list[str]:
@@ -200,6 +226,7 @@ def load_config(path: str | None = None) -> Config:
     )
     cfg.kids = [_kid_from_dict(d) for d in raw.get("kids", []) if isinstance(d, dict) and d.get("name")]
     cfg.kids.sort(key=lambda k: k.name.lower())
+    cfg.source_path = os.path.abspath(real)
     return cfg
 
 

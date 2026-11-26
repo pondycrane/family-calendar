@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import time
 
 import pytest
@@ -120,6 +121,45 @@ def _tiny_png() -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG", bits=1)
     return buf.getvalue()
+
+
+def test_relative_db_anchors_to_config_dir(tmp_path):
+    """A relative sqlite URL resolves next to the CONFIG file, not the cwd —
+    on a shared machine nothing may land outside the user's home/clone."""
+    import os
+    from family_calendar.config import load_config
+
+    cfg_file = tmp_path / "family-calendar.yaml"
+    cfg_file.write_text("database: sqlite:///family_calendar.db\n")
+    cwd = tmp_path / "unrelated-cwd"
+    cwd.mkdir()
+    cfg = load_config(str(cfg_file))
+    resolved = cfg.resolve_database()
+    assert resolved.startswith("sqlite:///")
+    assert os.path.dirname(resolved[len("sqlite:///"):]) == str(tmp_path)
+    # absolute urls (and postgres urls) pass through untouched
+    assert cfg.resolve_database.__doc__  # sanity: the helper is the anchor point
+
+
+def test_home_relative_google_token():
+    """Google credentials default INSIDE the user's home, never a shared path."""
+    from family_calendar.config import GoogleCfg
+
+    g = GoogleCfg()
+    assert g.token.startswith("~/.config/family-calendar/")
+    assert g.client_secrets.startswith("~/.config/family-calendar/")
+    assert os.path.expanduser(g.token).startswith(os.path.expanduser("~"))
+
+
+def test_resolve_database_passthrough(tmp_path):
+    from family_calendar.config import Config
+
+    c = Config()
+    c.source_path = str(tmp_path / "cfg.yaml")
+    c.database = "postgresql://u:p@db.example:5432/fam"
+    assert c.resolve_database() == "postgresql://u:p@db.example:5432/fam"
+    c.database = "sqlite:////abs/path/db.sqlite"
+    assert c.resolve_database() == "sqlite:////abs/path/db.sqlite"
 
 
 def test_pic_key_stability():

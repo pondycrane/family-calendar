@@ -4,7 +4,7 @@ The tooling an agent or human uses to produce ONE calendar picture by hand:
 takes an SVG or PNG source — a local file, or the URL of a small line drawing
 found online (an existing ``./assets/calendar-icons/<key>.svg`` is used
 automatically) — renders it **1-bit black & white** at the tile size, and
-upserts the resulting PNG bytes into the picture store (``cfg.database``)
+upserts the resulting PNG bytes into the picture store (``cfg.resolve_database()``)
 keyed by the event's ``pic`` string.  Rerunning with the same key overwrites
 (idempotent) — regenerating artwork is the primary use.
 
@@ -95,10 +95,15 @@ def load_png_bytes(source_path: str, width: int, height: int,
     return rasterize_line_art(raw, width, height, threshold)
 
 
-def default_source(pic_key: str) -> str | None:
-    """The conventional per-key source: ``./assets/calendar-icons/<key>.svg``
-    relative to the working directory, when it exists."""
-    candidate = os.path.join("assets", "calendar-icons", f"{pic_key}.svg")
+def default_source(pic_key: str, anchor: str | None = None) -> str | None:
+    """The conventional per-key source: ``assets/calendar-icons/<key>.svg``.
+
+    Resolved against *anchor* (the config file's directory, i.e. the clone)
+    rather than the process cwd, so the right clone's assets are found no
+    matter where the command runs from.  Read-only input lookup.
+    """
+    base = anchor or os.getcwd()
+    candidate = os.path.join(base, "assets", "calendar-icons", f"{pic_key}.svg")
     return candidate if os.path.isfile(candidate) else None
 
 
@@ -156,7 +161,7 @@ def run_add(cfg, key: str, source: str | None, size, threshold: int,
     missing source or a failed fetch/render.
     """
     width, height = _parse_size(size)
-    source = source or default_source(key)
+    source = source or default_source(key, anchor=cfg.anchor_dir())
     if not source:
         raise ValueError(
             f"no source for key {key!r}: pass a source or add "
@@ -172,7 +177,7 @@ def run_add(cfg, key: str, source: str | None, size, threshold: int,
             f.write(png)
         print(f"Wrote {len(png)} bytes to {out}")
 
-    store = open_pic_store(cfg.database)
+    store = open_pic_store(cfg.resolve_database())
     try:
         rec = store.put(key, png, width, height)
         print(
@@ -213,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.list:
-        store = open_pic_store(cfg.database)
+        store = open_pic_store(cfg.resolve_database())
         try:
             for k in store.keys():
                 print(k)

@@ -1140,7 +1140,7 @@ def run_pics(cfg, dry_run: bool = False, force: bool = False, since_days: int = 
         threshold = int(threshold)
 
     try:
-        cal, pic_store = open_stores(cfg.database)
+        cal, pic_store = open_stores(cfg.resolve_database())
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: picture store unavailable at {cfg.database!r}: {exc}",
               file=sys.stderr)
