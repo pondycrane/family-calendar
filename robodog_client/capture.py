@@ -10,8 +10,7 @@ RD_SHOT header / buffer size:
   screen is therefore 400x300 landscape in BOTH, and the same single rotation
   (`raw.rotate(90)`) recovers it — the buffer size and the RD_SHOT header
   (both announce w=400 h=300) cannot tell the two firmwares apart, and they
-  do not need to: the decode is identical, only the vision prompt differs
-  (see PANEL_VISION_PROMPT).
+  do not need to: the decode is identical.
 - Hermes voice app (XiaoZhi rebuilt with the RoboDog capture hook): the
   ST7305 landscape panel memory (400x300) produced by the upstream
   custom_lcd_display.cc landscape LUT — inverted here so the PNG is the
@@ -34,17 +33,11 @@ the same sequence flash.sh uses) so the firmware emits its capture frames
 again.
 """
 import argparse
-import base64
-import json
-import os
 import re
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
-
-import serial
 
 from PIL import Image
 
@@ -170,61 +163,6 @@ def landscape_view(raw):
     return raw.rotate(90, expand=True)
 
 
-# Vision readback — "read the screenshot so the agent can reason": the same
-# any self-hosted OpenAI-compatible vision model (Qwen2.5-VL-class,
-# ~/.hermes/config.yaml "vision"). Override via RD_VISION_BASE_URL /
-# RD_VISION_MODEL.
-VISION_BASE = os.environ.get("RD_VISION_BASE_URL", "http://127.0.0.1:8000/v1")
-VISION_MODEL = os.environ.get("RD_VISION_MODEL",
-                              "Qwen/Qwen2.5-VL-72B-Instruct")
-# The u8g2 frames (calendar and home) share a buffer size and a decode, so one
-# prompt must serve both: transcribe EVERY drawn line verbatim and let the
-# caller's assertions pick what matters (clock + rows for the calendar, name +
-# reading + status for the env panel).
-PANEL_VISION_PROMPT = (
-    "This is a monochrome reflective LCD screen (400x300, one ink). Transcribe "
-    "exactly, in the ORIGINAL language/script, every line of text actually "
-    "drawn, top to bottom — e.g. a device name, a date/time or clock label, "
-    "event rows, a temperature/humidity reading with its unit, a status word "
-    "('updated', 'stale', 'no wifi', 'no reply'), a sample count, or plot axis "
-    "labels. Do not translate and do not infer a word that is absent; if the "
-    "screen has no text, say BLANK.\n"
-    "Output ONLY lines that are physically drawn on the panel: one per line, "
-    "no commentary, no summary, no 'none'/'absent'/'not shown' lines, and "
-    "never repeat this instruction's example words back.")
-
-HERMES_VISION_PROMPT = (
-    "This is the monochrome RLCD screen of an AI voice-assistant device "
-    "(XiaoZhi). Transcribe exactly any visible text (labels, dates, status or "
-    "subtitle lines) and describe what is shown (a face/character, icons, "
-    "layout). Transcribe in the ORIGINAL language/script — do not translate; "
-    "keep Chinese characters exactly as displayed. If the screen is blank, "
-    "say BLANK.\n"
-    "Reply as a short list.")
-
-
-def describe_image(path, prompt=PANEL_VISION_PROMPT):
-    """Vision-model transcription of a captured frame (OpenAI-compatible)."""
-    img = base64.b64encode(Path(path).read_bytes()).decode()
-    body = {
-        "model": VISION_MODEL,
-        "messages": [{"role": "user", "content": [
-            {"type": "image_url",
-             "image_url": {"url": f"data:image/png;base64,{img}"}},
-            {"type": "text", "text": prompt},
-        ]}],
-        "max_tokens": 400,
-    }
-    req = urllib.request.Request(
-        f"{VISION_BASE}/chat/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        out = json.load(resp)
-    return out["choices"][0]["message"]["content"]
-
-
-
 def wait_for_port(port, timeout=15.0):
     """Block until `port` exists again after a reset.
 
@@ -241,6 +179,8 @@ def wait_for_port(port, timeout=15.0):
 
 
 def read_frames(port, n=1, timeout=30):
+    import serial  # only the device path needs pyserial
+
     frames = []
     wait_for_port(port)
     s = serial.Serial(port, 115200, timeout=1)
@@ -313,9 +253,6 @@ def main():
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--i1", metavar="FILE", default=None,
                     help="decode an already-captured .i1 dump (no device)")
-    ap.add_argument("--describe", action="store_true",
-                    help="vision-model transcription of each captured frame "
-                         "(Qwen2.5-VL via the hermes vision endpoint)")
     args = ap.parse_args()
 
     out = Path(args.out or (Path(__file__).resolve().parent / "shots"))
@@ -340,10 +277,13 @@ def main():
         if args.listen:
             print(f"sending RD_LISTEN to {args.port} (software button) ...",
                   file=sys.stderr)
-            from e2e_rig import arm_and_send  # noqa: PLC0415
+            wait_for_port(args.port)
+            import serial  # local: the device path needs pyserial
 
-            arm_and_send(args.port, "RD_LISTEN", settle=1.0, after=0.2)
-            time.sleep(1)
+            with serial.Serial(args.port, 115200, timeout=1) as s:
+                s.write(b"RD_LISTEN\n")
+                s.flush()
+            time.sleep(1.2)
         frames = read_frames(args.port, n=args.n, timeout=args.timeout)
         if not frames:
             sys.exit("no RD_SHOT frames captured — is robodog/hermes "
@@ -363,8 +303,6 @@ def main():
             raw.save(out / "panel_landscape.png")
             print(f"frame {i}: hermes landscape {w}x{h} -> "
                   f"panel_landscape.png", file=sys.stderr)
-            shot_for_vision = out / "panel_landscape.png"
-            prompt = HERMES_VISION_PROMPT
         else:
             raw = decode_raw(data)
             raw.save(out / "panel_raw_portrait.png")
@@ -378,16 +316,6 @@ def main():
             print(f"frame {i}: landscape view = rot90 (u8g2 R1) -> "
                   f"panel_raw_portrait.png / panel_landscape.png",
                   file=sys.stderr)
-            shot_for_vision = out / "panel_landscape.png"
-            prompt = PANEL_VISION_PROMPT
-        if args.describe:
-            print(f"frame {i}: vision readback ...", file=sys.stderr)
-            try:
-                txt = describe_image(shot_for_vision, prompt=prompt)
-                (out / f"frame{i}_analysis.txt").write_text(txt)
-                print(f"--- frame {i} vision readback ---\n{txt}")
-            except Exception as e:   # pragma: no cover — network/model path
-                print(f"frame {i}: vision readback failed: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

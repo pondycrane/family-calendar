@@ -240,8 +240,8 @@ static void draw_header(u8g2_t *u8g2, const rd_config_t *cfg, uint64_t now)
     }
 }
 
-/* The word for each state (a word beats an icon, and it is what the vision
- * readback can verify). */
+/* The word for each state (a word beats an icon, and it stays legible on the
+ * captured PNG without any OCR). */
 static const char *state_word(rd_state_t state)
 {
     switch (state) {

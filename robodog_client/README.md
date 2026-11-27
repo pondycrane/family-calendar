@@ -303,11 +303,11 @@ FC_WIFI_SSID=... FC_WIFI_PASS=... \
 
 # capture: reset the board, then read frames; make --n/--timeout wide enough
 # that WiFi connect + first calendar sync happen (sync landed ~40s post-boot here)
-python3 capture.py --port /dev/ttyACM0 --reset --n 4 --timeout 100 --describe
+python3 capture.py --port /dev/ttyACM0 --reset --n 4 --timeout 100
 #   shots/frameN.i1                raw 15200-byte u8g2 buffer (panel memory)
 #   shots/panel_raw_portrait.png   panel-native 300×400
 #   shots/panel_landscape.png      400×300 as seen in landscape
-#   shots/frameN_analysis.txt      vision-model transcription (--describe)
+#   (the device path needs `pyserial`; `--i1` decodes a saved dump with Pillow only)
 ```
 
 **Reading the device state from the screenshot:**
@@ -328,7 +328,7 @@ python3 capture.py --port /dev/ttyACM0 --reset --n 4 --timeout 100 --describe
   rather than a second current reading. **Neither line is drawn** when the
   server sent no `Weather` (weather disabled / no sync yet), so a blank band is
   "no forecast", not "0°F".  The icon is a shape, so verify it by eye on the
-  PNG; the readback only transcribes the temperature.
+  PNG.
 - Row set == Postgres/`CalendarBundle` output → data path live; a stale/different
   set means the cache is being shown (compare timestamps against the header).
 - At most 5 event rows are drawn: the headline (176×176 picture, LEFT;
@@ -350,15 +350,14 @@ python3 capture.py --port /dev/ttyACM0 --reset --n 4 --timeout 100 --describe
 
 **Validation loop after a change** (layout, status hints, row logic,
 data path): build + flash normally (capture is compiled in), run the capture
-command above, and read the state from `frameN_analysis.txt` + the PNGs.
+command above, and read the state from `panel_landscape.png`.
 
-**Vision readback (so the agent can reason):** `--describe` sends the
-landscape frame to the same self-hosted vision model hermes uses —
-any OpenAI-compatible vision endpoint (override with
-`RD_VISION_BASE_URL` / `RD_VISION_MODEL`) — which transcribes the header clock
-and every row.  The agent reads that transcription (e.g.
-"2026-10-14 23:19 / Smoke test: Dinner 00:27 / …") instead of guessing from
-the XML/model, so iteration is driven by what the panel really shows.
+**No vision model in the loop.** The decode is deterministic: the u8g2 buffer
+*is* the panel pixel memory, so `panel_landscape.png` is exactly what the panel
+shows rather than a reconstruction.  Verification is by looking at that PNG —
+the header clock, the state word, the row set and the weather band are all
+legible at 400×300 unaided.  There is no image-accuracy check to configure, no
+vision endpoint to point at, and no extra dependency to install.
 
 The raw buffer is the literal ST7305 payload (304×50 tiles = 300×400), so
 there is no interpretation between "what the firmware drew" and "what you see".
