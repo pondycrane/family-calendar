@@ -7,9 +7,11 @@ import time
 
 import pytest
 
+from family_calendar import store as store_mod
 from family_calendar.store import (
     GCAL_UID_PATTERN,
     SQLiteCalendarStore,
+    SQLitePicStore,
     open_stores,
     pic_key_for_uid,
 )
@@ -221,3 +223,137 @@ def test_events_for_pics(cal):
     now = int(time.time() * 1000)
     rows = cal.events_for_pics(cutoff_ms=now, now_ms=now)
     assert [r[0] for r in rows] == [gcal_uid(1)]
+
+
+# ---------------------------------------------------------------------------
+# Connection self-healing
+#
+# A long-lived store keeps ONE connection; when it dies, every later read used
+# to fail until the process restarted (on the panel: the calendar stopped
+# updating and the pictures vanished).  Each store must reconnect once and
+# retry, on both backends.
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_calendar_store_reopens_a_dead_handle(cal):
+    cal.upsert("family", gcal_uid(1), "J tennis", "", 1000, 2000, "ev_x", ["alex"])
+    cal._conn.close()  # the handle can no longer be used
+
+    events, _ = cal.sync("family", since_ms=0)
+
+    assert [e["title"] for e in events] == ["J tennis"]
+    # and writes work again on the reopened handle
+    cal.upsert("family", gcal_uid(2), "chess", "", 1000, 2000, "ev_y", ["alex"])
+    assert [e["title"] for e in cal.sync("family", since_ms=0)[0]] == [
+        "J tennis", "chess"]
+
+
+def test_sqlite_pic_store_reopens_a_dead_handle(tmp_path):
+    pics = SQLitePicStore(str(tmp_path / "pics.db"))
+    pics._conn.close()
+
+    assert pics.keys() == []
+    assert pics.get("ev_x") is None
+
+
+def _fake_psycopg(monkeypatch, rows=None):
+    """Bind a scripted psycopg into store_mod; returns its mutable state."""
+    class OperationalError(Exception):
+        pass
+
+    state = {"connects": 0, "executes": [], "fail": 0, "rows": rows or [],
+             "one": (1000,)}
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            state["executes"].append(sql)
+            if state["fail"] > 0:
+                state["fail"] -= 1
+                raise OperationalError(
+                    "sending prepared query failed: another command is already in progress")
+
+        def fetchone(self):
+            return state["one"]
+
+        def fetchall(self):
+            return state["rows"]
+
+    class _Conn:
+        closed = False
+        broken = False
+
+        def cursor(self):
+            return _Cursor()
+
+        def close(self):
+            self.closed = True
+
+    def connect(dsn, autocommit=False, connect_timeout=None):
+        state["connects"] += 1
+        state["connect_timeout"] = connect_timeout
+        return _Conn()
+
+    fake = type("_FakePsycopg", (), {
+        "connect": staticmethod(connect),
+        "OperationalError": OperationalError,
+    })
+    monkeypatch.setattr(store_mod, "psycopg", fake)
+    return state
+
+
+def test_postgres_calendar_store_reconnects_once_and_retries(monkeypatch):
+    state = _fake_psycopg(monkeypatch, rows=[
+        ("u1", "family", "Swim class", "", 1, 2, False, "swim", ["alex"]),
+    ])
+    store = store_mod.PostgresCalendarStore("postgresql://lmao:pw@pg:5432/lmao")
+    assert state["connects"] == 1
+    assert state["connect_timeout"] == store_mod.PG_CONNECT_TIMEOUT_S
+
+    state["fail"] = 1  # the live socket dies: first statement raises
+    events, watermark = store.sync("family", since_ms=0)
+
+    assert state["connects"] == 2  # exactly one reconnect
+    assert watermark == 1000
+    assert [e["uid"] for e in events] == ["u1"]
+    # the ensure-schema DDL (incl. triggers) is re-applied on the new connection
+    ddl = [s for s in state["executes"] if "CREATE" in s or "DROP TRIGGER" in s]
+    assert len(ddl) == 2 * len(store_mod._PG_SETUP)
+
+
+def test_postgres_pic_store_reconnects_once_and_retries(monkeypatch):
+    state = _fake_psycopg(monkeypatch)
+    state["one"] = None  # no such pic
+    store = store_mod.PostgresPicStore("postgresql://lmao:pw@pg:5432/lmao")
+
+    state["fail"] = 1
+    assert store.get("ev_x") is None
+    assert state["connects"] == 2
+
+
+def test_postgres_second_failure_propagates(monkeypatch):
+    state = _fake_psycopg(monkeypatch)
+    store = store_mod.PostgresCalendarStore("postgresql://lmao:pw@pg:5432/lmao")
+
+    state["fail"] = 2  # dies again right after the reconnect: no retry loop
+    with pytest.raises(store_mod.psycopg.OperationalError):
+        store.sync("family", since_ms=0)
+    assert state["connects"] == 2
+
+
+def test_postgres_other_errors_are_not_retried(monkeypatch):
+    state = _fake_psycopg(monkeypatch)
+    store = store_mod.PostgresCalendarStore("postgresql://lmao:pw@pg:5432/lmao")
+
+    def boom(cur):
+        raise ValueError("bad SQL")
+
+    with pytest.raises(ValueError):
+        store._run(boom)
+    assert state["connects"] == 1
+
