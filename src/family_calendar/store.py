@@ -25,6 +25,18 @@ Wire-relevant semantics preserved on BOTH backends:
   picture re-stamps the events that use it so displays re-fetch.
 
 Both stores are thread-safe (one connection + a lock), no ORM.
+
+Both backends also **self-heal their connection**. A long-lived store keeps ONE
+connection for the life of the process; when that connection dies (a Postgres
+backend restart / overlay blip, or an SQLite file handle that can no longer be
+used) every later query raised and the failure was sticky — the calendar and
+picture reads stayed broken until the process was restarted, which on the panel
+looks like "the calendar stopped updating and the pictures vanished". Each
+store now reconnects once and retries the statement batch on a
+connection-level error (see ``_run`` in ``_SQLiteMixin`` / ``_PgMixin``).
+Retrying is safe because every statement issued here is idempotent: ensure
+schema DDL, ``INSERT ... ON CONFLICT`` upserts, tombstone UPDATEs and plain
+SELECTs.
 """
 
 from __future__ import annotations
@@ -45,6 +57,23 @@ try:  # psycopg 3 — only needed for the postgres backend
     import psycopg
 except ImportError:  # pragma: no cover
     psycopg = None
+
+# Connection-level failures that warrant ONE reconnect + retry.  Resolved at
+# call time (not import time) so a swapped-in psycopg — tests, or an
+# environment where psycopg is absent — is honoured; an empty tuple matches
+# nothing, which keeps the except clause valid without psycopg.
+def _pg_operational_errors() -> tuple:
+    exc = getattr(psycopg, "OperationalError", None) if psycopg is not None else None
+    return (exc,) if isinstance(exc, type) else ()
+
+# SQLite has no socket to lose, but a closed / unusable file handle or an
+# interrupted WAL write surfaces as these; reopening the file is the recovery.
+_SQLITE_CONN_ERRORS: tuple = (sqlite3.OperationalError, sqlite3.ProgrammingError)
+
+# Hard ceiling on a Postgres reconnect.  Without one, an unreachable server
+# blocks the caller on the socket for the OS TCP timeout — and these stores are
+# called synchronously from the TCP :4247 service and the gRPC handler.
+PG_CONNECT_TIMEOUT_S = 5
 
 DEFAULT_MAX_EVENTS = 100
 
@@ -206,12 +235,47 @@ ON CONFLICT(pic_key) DO UPDATE SET
 class _SQLiteMixin:
     """Shared plumbing for the two SQLite stores."""
 
+    _conn: sqlite3.Connection
+    _path: str
+
     def _connect(self, path: str) -> None:
-        self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SQLITE_SCHEMA)
-        self._conn.commit()
-        self._conn.create_function("regexp", 2, _sqlite_regexp)
+        self._path = path
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SQLITE_SCHEMA)
+        conn.commit()
+        conn.create_function("regexp", 2, _sqlite_regexp)
+        self._conn = conn
+
+    def _reconnect(self) -> None:
+        """Replace a connection that can no longer be used (re-opens the file)."""
+        conn = self._conn
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — a dead handle must not mask the real error
+            pass
+        self._connect(self._path)
+
+    def _run(self, fn):
+        """Run ``fn(conn)`` under the lock, reopening the DB once on failure.
+
+        A long-lived SQLite connection can be left unusable (a closed handle,
+        an interrupted WAL write); without this every later read fails for the
+        life of the process.  Retrying re-executes the batch on a fresh
+        connection, which is safe: the statements are upserts, idempotent
+        UPDATEs and SELECTs.
+        """
+        with self._lock:
+            for attempt in (0, 1):
+                try:
+                    return fn(self._conn)
+                except _SQLITE_CONN_ERRORS as e:
+                    if attempt:
+                        raise
+                    _logger.warning(
+                        "SQLite connection unusable (%s) — reopening and retrying", e)
+                    self._reconnect()
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _db_now_ms(self) -> int:
         cur = self._conn.execute(
@@ -242,16 +306,19 @@ class SQLiteCalendarStore(_SQLiteMixin):
                       " WHERE je.value = ?)")
             params.append(participant)
         params.append(max_events + 1)
-        with self._lock:
-            cur = self._conn.execute(
+
+        def _read(conn: sqlite3.Connection) -> tuple[int, list[tuple]]:
+            cur = conn.execute(
                 "SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)")
-            watermark = int(cur.fetchone()[0])
-            cur = self._conn.execute(
+            sampled = int(cur.fetchone()[0])
+            cur = conn.execute(
                 f"""SELECT {_EVENT_COLS} FROM cal_events {where}
                     ORDER BY updated_ms LIMIT ?""",
                 tuple(params),
             )
-            rows = cur.fetchall()
+            return sampled, cur.fetchall()
+
+        watermark, rows = self._run(_read)
         # SQLite stamps milliseconds; a row CHANGED in the same millisecond the
         # watermark was sampled would carry updated_ms == watermark and a
         # strict `>` would silently drop it forever.  Handing the client
@@ -269,27 +336,31 @@ class SQLiteCalendarStore(_SQLiteMixin):
     def upsert(self, calendar_id: str, uid: str, title: str, notes: str,
                start_ms: int, end_ms: int, pic: str,
                participants: list[str]) -> None:
-        now = self._db_now_ms()
-        with self._lock:
-            self._conn.execute(
+        def _write(conn: sqlite3.Connection) -> None:
+            now = self._db_now_ms()
+            conn.execute(
                 _SQLITE_UPSERT,
                 (uid, calendar_id, title, notes, int(start_ms), int(end_ms),
                  pic, json.dumps(sorted(participants)), now, now),
             )
-            self._conn.commit()
+            conn.commit()
+
+        self._run(_write)
 
     def tombstone(self, calendar_id: str, uid: str) -> None:
-        with self._lock:
-            self._conn.execute(
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
                 "UPDATE cal_events SET deleted = 1 WHERE uid = ? AND calendar_id = ?",
                 (uid, calendar_id),
             )
-            self._conn.commit()
+            conn.commit()
+
+        self._run(_write)
 
     def gcal_rows_in_window(self, calendar_id: str, from_ms: int,
                             to_ms: int) -> list[dict[str, Any]]:
-        with self._lock:
-            cur = self._conn.execute(
+        def _read(conn: sqlite3.Connection) -> list[tuple]:
+            cur = conn.execute(
                 """SELECT uid, title, start_ms, end_ms FROM cal_events
                    WHERE calendar_id = ? AND deleted = 0
                      AND start_ms >= ? AND start_ms < ?
@@ -297,15 +368,17 @@ class SQLiteCalendarStore(_SQLiteMixin):
                    ORDER BY start_ms""",
                 (calendar_id, int(from_ms), int(to_ms), GCAL_UID_PATTERN),
             )
-            rows = cur.fetchall()
+            return cur.fetchall()
+
+        rows = self._run(_read)
         return [{"uid": r[0], "title": r[1], "start_ms": r[2], "end_ms": r[3]}
                 for r in rows]
 
     def tombstone_missing(self, calendar_id: str, keep_uids: list[str],
                           from_ms: int, to_ms: int) -> list[str]:
-        with self._lock:
+        def _write(conn: sqlite3.Connection) -> list[str]:
             holders = ",".join("?" * len(keep_uids)) or "''"
-            cur = self._conn.execute(
+            cur = conn.execute(
                 f"""SELECT uid FROM cal_events
                    WHERE calendar_id = ? AND deleted = 0
                      AND start_ms >= ? AND start_ms < ?
@@ -317,22 +390,26 @@ class SQLiteCalendarStore(_SQLiteMixin):
             )
             doomed = [r[0] for r in cur.fetchall()]
             for uid in doomed:
-                self._conn.execute(
+                conn.execute(
                     "UPDATE cal_events SET deleted = 1 WHERE uid = ?", (uid,))
-            self._conn.commit()
-        return doomed
+            conn.commit()
+            return doomed
+
+        return self._run(_write)
 
     def events_for_pics(self, cutoff_ms: int, now_ms: int) -> list[tuple]:
         """(uid, title, pic, participants) of live kid events, nearest-now first."""
-        with self._lock:
-            cur = self._conn.execute(
+        def _read(conn: sqlite3.Connection) -> list[tuple]:
+            cur = conn.execute(
                 """SELECT uid, title, pic, participants FROM cal_events
                    WHERE deleted = 0 AND participants <> '[]' AND pic <> ''
                      AND start_ms > ?
                    ORDER BY abs(start_ms - ?), start_ms""",
                 (int(cutoff_ms), int(now_ms)),
             )
-            rows = cur.fetchall()
+            return cur.fetchall()
+
+        rows = self._run(_read)
         return [(r[0], r[1], r[2], _decode_participants(r[3])) for r in rows]
 
     def close(self) -> None:
@@ -346,10 +423,11 @@ class SQLitePicStore(_SQLiteMixin):
         self._connect(path)
 
     def put(self, pic_key: str, png_bytes: bytes, width: int, height: int) -> dict[str, Any]:
-        now = self._db_now_ms()
         tile = _png_bytes_to_tile_1bpp(png_bytes)
-        with self._lock:
-            self._conn.execute(
+
+        def _write(conn: sqlite3.Connection) -> tuple:
+            now = self._db_now_ms()
+            conn.execute(
                 _SQLITE_PIC_PUT,
                 (pic_key, int(width), int(height), png_bytes, tile, now, now),
             )
@@ -358,20 +436,21 @@ class SQLitePicStore(_SQLiteMixin):
             # MAX() guarantees the stamp strictly ADVANCES the row's clock even
             # when the DB millisecond has not ticked since the last watermark,
             # so a delta since_ms never misses the change.
-            self._conn.execute(
+            conn.execute(
                 """UPDATE cal_events SET title = title, rev = rev + 1,
                        updated_ms = MAX(?, updated_ms + 1)
                    WHERE pic = ? AND deleted = 0""",
                 (now, pic_key),
             )
-            self._conn.commit()
-            cur = self._conn.execute(
+            conn.commit()
+            cur = conn.execute(
                 "SELECT pic_key, width, height, mime, bytes, tile_1bpp,"
                 " created_ms, updated_ms FROM cal_pics WHERE pic_key = ?",
                 (pic_key,),
             )
-            row = cur.fetchone()
-        return self._row_to_pic(row)
+            return cur.fetchone()
+
+        return self._row_to_pic(self._run(_write))
 
     @staticmethod
     def _row_to_pic(row: tuple) -> dict[str, Any]:
@@ -383,25 +462,31 @@ class SQLitePicStore(_SQLiteMixin):
         }
 
     def get(self, pic_key: str) -> dict[str, Any] | None:
-        with self._lock:
-            cur = self._conn.execute(
+        def _read(conn: sqlite3.Connection) -> tuple | None:
+            cur = conn.execute(
                 "SELECT pic_key, width, height, mime, bytes, tile_1bpp,"
                 " created_ms, updated_ms FROM cal_pics WHERE pic_key = ?",
                 (pic_key,),
             )
-            row = cur.fetchone()
+            return cur.fetchone()
+
+        row = self._run(_read)
         return self._row_to_pic(row) if row else None
 
     def keys(self) -> list[str]:
-        with self._lock:
-            cur = self._conn.execute("SELECT pic_key FROM cal_pics ORDER BY pic_key")
-            return [r[0] for r in cur.fetchall()]
+        def _read(conn: sqlite3.Connection) -> list[tuple]:
+            cur = conn.execute("SELECT pic_key FROM cal_pics ORDER BY pic_key")
+            return cur.fetchall()
+
+        return [r[0] for r in self._run(_read)]
 
     def art_hashes(self) -> dict[str, str]:
-        with self._lock:
-            cur = self._conn.execute("SELECT pic_key, bytes FROM cal_pics")
-            rows = cur.fetchall()
-        return {hashlib.md5(bytes(b)).hexdigest(): k for k, b in rows}
+        def _read(conn: sqlite3.Connection) -> list[tuple]:
+            cur = conn.execute("SELECT pic_key, bytes FROM cal_pics")
+            return cur.fetchall()
+
+        return {hashlib.md5(bytes(b)).hexdigest(): k
+                for k, b in self._run(_read)}
 
     def close(self) -> None:
         with self._lock:
@@ -472,6 +557,10 @@ CREATE TRIGGER lmao_cal_tombstone_trg
     FOR EACH ROW EXECUTE FUNCTION lmao_cal_tombstone();
 """
 
+# Everything a fresh connection must (re-)apply: tables + the bookkeeping and
+# tombstone triggers.  Idempotent, so it is safe to re-run on every reconnect.
+_PG_SETUP = (_PG_SCHEMA, _PG_TOUCH_FN, _PG_TOMBSTONE_FN, _PG_TRIGGERS)
+
 _PG_UPSERT = """
 INSERT INTO cal_events(
     uid, calendar_id, title, notes, start_ms, end_ms, pic, participants, created_ms
@@ -503,19 +592,81 @@ ON CONFLICT(pic_key) DO UPDATE SET
 """
 
 
-class PostgresCalendarStore:
+class _PgMixin:
+    """Shared plumbing for the two Postgres stores: one connection, self-healing.
+
+    The connection lives as long as the process.  When the server side goes
+    away (a backend restart, a rescheduled Postgres pod, an overlay blip) the
+    socket dies and psycopg keeps raising ``OperationalError`` on every later
+    query — sticky, so calendar *and* picture reads stay broken until the
+    process restarts.  ``_run`` discards the dead connection, reconnects (with
+    a short connect timeout) and retries the statement batch once.
+    """
+
+    _conn: Any
+    _dsn: str
+
+    def _connect(self) -> None:
+        assert psycopg is not None  # guarded by each store's __init__
+        conn = psycopg.connect(
+            self._dsn, autocommit=True, connect_timeout=PG_CONNECT_TIMEOUT_S
+        )
+        try:
+            for sql in _PG_SETUP:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self._conn = conn
+
+    def _reconnect(self) -> None:
+        """Replace a dead connection (the ensure-schema DDL is re-applied)."""
+        conn = self._conn
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — a dead socket must not mask the error
+            pass
+        self._connect()
+
+    @staticmethod
+    def _is_dead(conn: Any) -> bool:
+        # `is True`, not truthiness: a fake connection in tests may not carry
+        # psycopg's closed/broken attributes at all.
+        return (getattr(conn, "closed", False) is True
+                or getattr(conn, "broken", False) is True)
+
+    def _run(self, fn):
+        """Run ``fn(cursor)`` under the lock, reconnecting once on failure."""
+        with self._lock:
+            for attempt in (0, 1):
+                if self._is_dead(self._conn):
+                    self._connect()
+                try:
+                    with self._conn.cursor() as cur:
+                        return fn(cur)
+                except _pg_operational_errors() as e:
+                    if attempt:
+                        raise
+                    _logger.warning(
+                        "Postgres connection lost (%s) — reconnecting and retrying",
+                        e)
+                    self._reconnect()
+        raise AssertionError("unreachable")  # pragma: no cover
+
+
+class PostgresCalendarStore(_PgMixin):
     def __init__(self, dsn: str) -> None:
         if psycopg is None:
             raise ImportError(
                 "psycopg is not installed. Install with: pip install 'psycopg[binary]'"
             )
         self._lock = threading.Lock()
-        self._conn = psycopg.connect(dsn, autocommit=True)
-        with self._lock, self._conn.cursor() as cur:
-            cur.execute(_PG_SCHEMA)
-            cur.execute(_PG_TOUCH_FN)
-            cur.execute(_PG_TOMBSTONE_FN)
-            cur.execute(_PG_TRIGGERS)
+        self._dsn = dsn
+        self._connect()
 
     def sync(self, calendar_id: str, since_ms: int = 0, max_events: int = 0,
              participant: str = "") -> tuple[list[dict[str, Any]], int]:
@@ -527,17 +678,19 @@ class PostgresCalendarStore:
             where += " AND participants @> %s::jsonb"
             params.append(json.dumps(participant))
         params.append(max_events + 1)
-        with self._lock:
-            with self._conn.cursor() as cur:
-                cur.execute(
-                    "SELECT (EXTRACT(epoch FROM clock_timestamp()) * 1000)::bigint")
-                watermark = int(cur.fetchone()[0])
-                cur.execute(
-                    f"""SELECT {_EVENT_COLS} FROM cal_events {where}
-                        ORDER BY updated_ms LIMIT %s""",
-                    tuple(params),
-                )
-                rows = cur.fetchall()
+
+        def _read(cur: Any) -> tuple[int, list[tuple]]:
+            cur.execute(
+                "SELECT (EXTRACT(epoch FROM clock_timestamp()) * 1000)::bigint")
+            sampled = int(cur.fetchone()[0])
+            cur.execute(
+                f"""SELECT {_EVENT_COLS} FROM cal_events {where}
+                    ORDER BY updated_ms LIMIT %s""",
+                tuple(params),
+            )
+            return sampled, cur.fetchall()
+
+        watermark, rows = self._run(_read)
         if len(rows) > max_events:
             _logger.warning(
                 "Calendar sync window exceeds %d events (truncated)", max_events)
@@ -547,24 +700,28 @@ class PostgresCalendarStore:
     def upsert(self, calendar_id: str, uid: str, title: str, notes: str,
                start_ms: int, end_ms: int, pic: str,
                participants: list[str]) -> None:
-        with self._lock, self._conn.cursor() as cur:
+        def _write(cur: Any) -> None:
             cur.execute(
                 _PG_UPSERT,
                 (uid, calendar_id, title, notes, int(start_ms), int(end_ms),
                  pic, json.dumps(sorted(participants))),
             )
 
+        self._run(_write)
+
     def tombstone(self, calendar_id: str, uid: str) -> None:
-        with self._lock, self._conn.cursor() as cur:
+        def _write(cur: Any) -> None:
             cur.execute(
                 "UPDATE cal_events SET deleted = TRUE"
                 " WHERE uid = %s AND calendar_id = %s",
                 (uid, calendar_id),
             )
 
+        self._run(_write)
+
     def gcal_rows_in_window(self, calendar_id: str, from_ms: int,
                             to_ms: int) -> list[dict[str, Any]]:
-        with self._lock, self._conn.cursor() as cur:
+        def _read(cur: Any) -> list[tuple]:
             cur.execute(
                 """SELECT uid, title, start_ms, end_ms FROM cal_events
                    WHERE calendar_id = %s AND deleted = FALSE
@@ -573,13 +730,15 @@ class PostgresCalendarStore:
                    ORDER BY start_ms""",
                 (calendar_id, int(from_ms), int(to_ms), GCAL_UID_PATTERN),
             )
-            rows = cur.fetchall()
+            return cur.fetchall()
+
+        rows = self._run(_read)
         return [{"uid": r[0], "title": r[1], "start_ms": r[2], "end_ms": r[3]}
                 for r in rows]
 
     def tombstone_missing(self, calendar_id: str, keep_uids: list[str],
                           from_ms: int, to_ms: int) -> list[str]:
-        with self._lock, self._conn.cursor() as cur:
+        def _write(cur: Any) -> list[tuple]:
             cur.execute(
                 """UPDATE cal_events SET deleted = TRUE
                    WHERE calendar_id = %s AND deleted = FALSE
@@ -590,11 +749,12 @@ class PostgresCalendarStore:
                 (calendar_id, int(from_ms), int(to_ms), GCAL_UID_PATTERN,
                  list(keep_uids)),
             )
-            rows = cur.fetchall()
-        return [r[0] for r in rows]
+            return cur.fetchall()
+
+        return [r[0] for r in self._run(_write)]
 
     def events_for_pics(self, cutoff_ms: int, now_ms: int) -> list[tuple]:
-        with self._lock, self._conn.cursor() as cur:
+        def _read(cur: Any) -> list[tuple]:
             cur.execute(
                 """SELECT uid, title, pic, participants FROM cal_events
                    WHERE deleted = FALSE AND participants <> '[]'::jsonb AND pic <> ''
@@ -602,7 +762,9 @@ class PostgresCalendarStore:
                    ORDER BY abs(start_ms - %s), start_ms""",
                 (int(cutoff_ms), int(now_ms)),
             )
-            rows = cur.fetchall()
+            return cur.fetchall()
+
+        rows = self._run(_read)
         return [(r[0], r[1], r[2], list(r[3] or [])) for r in rows]
 
     def close(self) -> None:
@@ -610,7 +772,7 @@ class PostgresCalendarStore:
             self._conn.close()
 
 
-class PostgresPicStore:
+class PostgresPicStore(_PgMixin):
     DEFAULT_MIME = "image/png"
 
     def __init__(self, dsn: str) -> None:
@@ -619,14 +781,14 @@ class PostgresPicStore:
                 "psycopg is not installed. Install with: pip install 'psycopg[binary]'"
             )
         self._lock = threading.Lock()
-        self._conn = psycopg.connect(dsn, autocommit=True)
-        with self._lock, self._conn.cursor() as cur:
-            cur.execute(_PG_SCHEMA)
+        self._dsn = dsn
+        self._connect()
 
     def put(self, pic_key: str, png_bytes: bytes, width: int, height: int) -> dict[str, Any]:
         tile = _png_bytes_to_tile_1bpp(png_bytes)
         now_ms = _now_ms()
-        with self._lock, self._conn.cursor() as cur:
+
+        def _write(cur: Any) -> tuple | None:
             cur.execute(
                 _PG_PIC_PUT,
                 (pic_key, int(width), int(height), png_bytes, tile, now_ms, now_ms),
@@ -643,7 +805,9 @@ class PostgresPicStore:
                 " created_ms, updated_ms FROM cal_pics WHERE pic_key = %s",
                 (pic_key,),
             )
-            row = cur.fetchone()
+            return cur.fetchone()
+
+        row = self._run(_write)
         if row is None:  # an INSERT ... ON CONFLICT DO UPDATE always returns
             raise RuntimeError(f"pic put did not return a row for {pic_key!r}")
         return self._row_to_pic(row)
@@ -658,24 +822,30 @@ class PostgresPicStore:
         }
 
     def get(self, pic_key: str) -> dict[str, Any] | None:
-        with self._lock, self._conn.cursor() as cur:
+        def _read(cur: Any) -> tuple | None:
             cur.execute(
                 "SELECT pic_key, width, height, mime, bytes, tile_1bpp,"
                 " created_ms, updated_ms FROM cal_pics WHERE pic_key = %s",
                 (pic_key,),
             )
-            row = cur.fetchone()
+            return cur.fetchone()
+
+        row = self._run(_read)
         return self._row_to_pic(row) if row else None
 
     def keys(self) -> list[str]:
-        with self._lock, self._conn.cursor() as cur:
+        def _read(cur: Any) -> list[tuple]:
             cur.execute("SELECT pic_key FROM cal_pics ORDER BY pic_key")
-            return [r[0] for r in cur.fetchall()]
+            return cur.fetchall()
+
+        return [r[0] for r in self._run(_read)]
 
     def art_hashes(self) -> dict[str, str]:
-        with self._lock, self._conn.cursor() as cur:
+        def _read(cur: Any) -> list[tuple]:
             cur.execute("SELECT pic_key, md5(bytes) FROM cal_pics")
-            return {h: k for k, h in cur.fetchall()}
+            return cur.fetchall()
+
+        return {h: k for k, h in self._run(_read)}
 
     def close(self) -> None:
         with self._lock:
